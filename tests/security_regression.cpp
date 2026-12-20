@@ -31,6 +31,18 @@ int main() {
     // A truncated cache must be rejected without changing live state.
     assert(load_cache_from_memory(cache, 15) == 0);
 
+    // The browser solver must return a legal move within its hard node budget
+    // even when the opening book is unavailable.
+    const uint64_t first_piece = uint64_t{1} << (3 * (ROWS + 1));
+    const int reply = get_best_move(
+        static_cast<uint32_t>(first_piece), static_cast<uint32_t>(first_piece >> 32),
+        0, 0,
+        static_cast<uint32_t>(first_piece), static_cast<uint32_t>(first_piece >> 32),
+        1);
+    assert(reply >= 0 && reply < COLS);
+    assert(!(first_piece & top(reply)));
+    assert(get_last_search_nodes() <= 150000);
+
     // The exported solver must reject impossible move counts.
     assert(get_best_move(0, 0, 0, 0, 0, 0, 43) == -1);
     return 0;

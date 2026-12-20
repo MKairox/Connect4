@@ -20,6 +20,7 @@ const { chromium } = require(path.join(process.env.PLAYWRIGHT_NODE_MODULES || ''
         await page.goto('http://127.0.0.1:4173/', { waitUntil: 'networkidle' });
         await page.waitForFunction(
             () => document.querySelector('#loading')?.classList.contains('hidden'),
+            null,
             { timeout: 60000 }
         );
 
@@ -34,6 +35,7 @@ const { chromium } = require(path.join(process.env.PLAYWRIGHT_NODE_MODULES || ''
             await page.waitForFunction(
                 () => document.querySelectorAll('.cell.player1').length === 1 &&
                       document.querySelectorAll('.cell.player2').length === 1,
+                null,
                 { timeout: 30000 }
             );
         } catch (error) {
@@ -45,13 +47,16 @@ const { chromium } = require(path.join(process.env.PLAYWRIGHT_NODE_MODULES || ''
         // Reset while keeping the worker alive.
         await page.locator('#new-game-btn').click();
         await page.waitForFunction(
-            () => document.querySelectorAll('.cell.player1, .cell.player2').length === 0
+            () => document.querySelectorAll('.cell.player1, .cell.player2').length === 0,
+            null,
+            { timeout: 10000 }
         );
 
         // Switch sides: AI must make the opening move autonomously.
         await page.locator('#order-btn').click();
         await page.waitForFunction(
             () => document.querySelectorAll('.cell.player1, .cell.player2').length === 1,
+            null,
             { timeout: 30000 }
         );
 

@@ -30,11 +30,16 @@ const { chromium } = require(path.join(process.env.PLAYWRIGHT_NODE_MODULES || ''
 
         // Human opens in the fourth column; the worker must answer with a legal move.
         await page.locator('#column-buttons .column-btn').nth(3).click();
-        await page.waitForFunction(
-            () => document.querySelectorAll('.cell.player1').length === 1 &&
-                  document.querySelectorAll('.cell.player2').length === 1,
-            { timeout: 30000 }
-        );
+        try {
+            await page.waitForFunction(
+                () => document.querySelectorAll('.cell.player1').length === 1 &&
+                      document.querySelectorAll('.cell.player2').length === 1,
+                { timeout: 30000 }
+            );
+        } catch (error) {
+            const status = await page.locator('#turn-info').textContent();
+            throw new Error(`AI did not answer the first move (status: ${status})\\nConsole: ${browserConsole.join('\\n')}\\nPage errors: ${pageErrors.join('\\n')}\\nFailed requests: ${failedRequests.join('\\n')}\\nOriginal: ${error.message}`);
+        }
 
         // Reset while keeping the worker alive.
         await page.locator('#new-game-btn').click();

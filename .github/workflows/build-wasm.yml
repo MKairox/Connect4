@@ -46,6 +46,7 @@ jobs:
           test -s connect4_clean.wasm
           node --check connect4_clean.js
           node --check game_clean.js
+          node --check ai-worker.js
           node --check wasm-config.js
       - uses: actions/upload-artifact@v4
         with:
@@ -53,5 +54,9 @@ jobs:
           path: |
             connect4_clean.js
             connect4_clean.wasm
+            ai-worker.js
+            wasm-config.js
+            game_clean.js
+            index.html
           if-no-files-found: error
           retention-days: 14

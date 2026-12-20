@@ -157,7 +157,7 @@ static inline uint64_t possible_non_losing(uint64_t pos, uint64_t mask) {
 
 
 
-// transposition table - SAME SIZE AS PC VERSION (2 GiB)
+// Transposition table: 16 MiB, sized for mobile and low-memory browsers.
 
 struct TT {
 

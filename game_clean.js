@@ -95,141 +95,105 @@ class Game {
     }
 }
 
-// AI wrapper using WASM
+// AI runs in a dedicated worker so deep searches never block the UI thread.
 class ConnectFourAI {
     constructor() {
+        this.worker = null;
         this.initialized = false;
-        this.init_ai = null;
-        this.load_book = null;
-        this.load_cache = null;
-        this.save_cache = null;
-        this.reset_game = null;
-        this.play_move = null;
-        this.get_cell = null;
-        this.is_game_over = null;
-        this.get_winner = null;
-        this.get_best_move = null;
+        this.initializing = null;
+        this.nextRequestId = 1;
+        this.pending = new Map();
     }
 
-    async init() {
-        try {
-            // Emscripten creates a global Module object, we need to wait for it to be ready
-            if (typeof Module === 'undefined') {
-                console.error('Module not loaded');
+    init() {
+        if (this.initializing) return this.initializing;
+
+        this.initializing = new Promise((resolve, reject) => {
+            if (typeof Worker === 'undefined') {
+                reject(new Error('Web Workers are not supported by this browser'));
                 return;
             }
-            
-            // Wait for Module to be ready
-            await new Promise((resolve) => {
-                if (Module.calledRun) {
-                    resolve();
-                } else {
-                    Module.onRuntimeInitialized = resolve;
-                }
-            });
-            
-            this.malloc = Module.cwrap('malloc', 'number', ['number']);
-            this.free = Module.cwrap('free', 'void', ['number']);
-            this.load_book = Module.cwrap('load_book', 'number', ['string']);
-            this.load_book_from_memory = Module.cwrap('load_book_from_memory', 'number', ['number', 'number']);
-            this.load_cache = Module.cwrap('load_cache', 'number', ['string']);
-            this.load_cache_from_memory = Module.cwrap('load_cache_from_memory', 'number', ['number', 'number']);
-            this.copy_to_memory = Module.cwrap('copy_to_memory', 'void', ['number', 'number', 'number']);
-            this.save_cache = Module.cwrap('save_cache', 'number', ['string']);
-            this.reset_game = Module.cwrap('reset_game', 'void', []);
-            this.init_ai = Module.cwrap('init_ai', 'void', []);
-            this.play_move = Module.cwrap('play_move', 'number', ['number']);
-            this.get_cell = Module.cwrap('get_cell', 'number', ['number', 'number']);
-            this.is_game_over = Module.cwrap('is_game_over', 'number', []);
-            this.get_winner = Module.cwrap('get_winner', 'number', []);
-            this.get_best_move = Module.cwrap('get_best_move', 'number', ['number', 'number', 'number', 'number', 'number', 'number', 'number']);
-            
-            this.init_ai();
-            
-            // Load book and cache in parallel for faster loading
-            const [bookResponse, cacheResponse] = await Promise.all([
-                fetch('7x6.book'),
-                fetch('opening_override.bin')
-            ]);
-            
-            // Load book
+
             try {
-                if (bookResponse.ok) {
-                    const bookData = await bookResponse.arrayBuffer();
-                    const bookDataArray = new Uint8Array(bookData);
-                    const bookPtr = this.malloc(bookDataArray.length);
-                    // Try different heap access methods
-                    if (Module.HEAP8) {
-                        for (let i = 0; i < bookDataArray.length; i++) {
-                            Module.HEAP8[bookPtr + i] = bookDataArray[i];
-                        }
-                    } else if (Module.HEAPU8) {
-                        for (let i = 0; i < bookDataArray.length; i++) {
-                            Module.HEAPU8[bookPtr + i] = bookDataArray[i];
-                        }
-                    } else if (Module.wasmMemory) {
-                        const heap = new Int8Array(Module.wasmMemory.buffer);
-                        for (let i = 0; i < bookDataArray.length; i++) {
-                            heap[bookPtr + i] = bookDataArray[i];
-                        }
+                this.worker = new Worker('ai-worker.js');
+                this.worker.addEventListener('message', (event) => {
+                    const message = event.data || {};
+
+                    if (message.type === 'ready') {
+                        this.initialized = true;
+                        resolve();
+                        return;
                     }
-                    this.load_book_from_memory(bookPtr, bookDataArray.length);
-                    this.free(bookPtr);
-                }
-            } catch (e) {
-                // Book loading failed, AI will still work without it
-            }
-            
-            // Load cache
-            try {
-                if (cacheResponse.ok) {
-                    const cacheData = await cacheResponse.arrayBuffer();
-                    const cacheDataArray = new Uint8Array(cacheData);
-                    const cachePtr = this.malloc(cacheDataArray.length);
-                    // Try different heap access methods
-                    if (Module.HEAP8) {
-                        for (let i = 0; i < cacheDataArray.length; i++) {
-                            Module.HEAP8[cachePtr + i] = cacheDataArray[i];
-                        }
-                    } else if (Module.HEAPU8) {
-                        for (let i = 0; i < cacheDataArray.length; i++) {
-                            Module.HEAPU8[cachePtr + i] = cacheDataArray[i];
-                        }
-                    } else if (Module.wasmMemory) {
-                        const heap = new Int8Array(Module.wasmMemory.buffer);
-                        for (let i = 0; i < cacheDataArray.length; i++) {
-                            heap[cachePtr + i] = cacheDataArray[i];
-                        }
+
+                    if (message.type === 'init-error') {
+                        const error = new Error(message.error || 'WASM worker initialization failed');
+                        this.fail(error);
+                        reject(error);
+                        return;
                     }
-                    this.load_cache_from_memory(cachePtr, cacheDataArray.length);
-                    this.free(cachePtr);
-                }
-            } catch (e) {
-                // Cache loading failed, AI will still work without it
+
+                    const pending = this.pending.get(message.id);
+                    if (!pending) return;
+                    this.pending.delete(message.id);
+
+                    if (message.type === 'move') {
+                        pending.resolve(message.col);
+                    } else {
+                        pending.reject(new Error(message.error || 'WASM worker request failed'));
+                    }
+                });
+
+                this.worker.addEventListener('error', (event) => {
+                    const error = new Error(event.message || 'AI worker crashed');
+                    this.fail(error);
+                    reject(error);
+                });
+
+                this.worker.postMessage({ type: 'init' });
+            } catch (error) {
+                this.fail(error);
+                reject(error);
             }
-            
-            this.initialized = true;
-        } catch (error) {
-            console.error('Failed to initialize WASM:', error);
-        }
+        });
+
+        return this.initializing;
+    }
+
+    fail(error) {
+        this.initialized = false;
+        for (const pending of this.pending.values()) pending.reject(error);
+        this.pending.clear();
+        if (this.worker) this.worker.terminate();
+        this.worker = null;
     }
 
     getBestMove(game) {
-        if (!this.initialized) {
-            console.error('AI not initialized');
-            return 3;
+        if (!this.initialized || !this.worker) {
+            return Promise.reject(new Error('AI worker is not initialized'));
         }
-        
-        // Split 64-bit BigInt into low/high 32-bit parts
-        const pos1Low = Number(game.pos1 & 0xFFFFFFFFn);
-        const pos1High = Number((game.pos1 >> 32n) & 0xFFFFFFFFn);
-        const pos2Low = Number(game.pos2 & 0xFFFFFFFFn);
-        const pos2High = Number((game.pos2 >> 32n) & 0xFFFFFFFFn);
-        const maskLow = Number(game.mask & 0xFFFFFFFFn);
-        const maskHigh = Number((game.mask >> 32n) & 0xFFFFFFFFn);
-        const moves = game.moves;
-        
-        return this.get_best_move(pos1Low, pos1High, pos2Low, pos2High, maskLow, maskHigh, moves);
+
+        const id = this.nextRequestId++;
+        return new Promise((resolve, reject) => {
+            this.pending.set(id, { resolve, reject });
+            try {
+                this.worker.postMessage({
+                    type: 'best-move',
+                    id,
+                    pos1: game.pos1.toString(),
+                    pos2: game.pos2.toString(),
+                    mask: game.mask.toString(),
+                    moves: game.moves
+                });
+            } catch (error) {
+                this.pending.delete(id);
+                reject(error);
+            }
+        });
+    }
+
+    destroy() {
+        this.fail(new Error('AI worker terminated'));
+        this.initializing = null;
     }
 }
 
@@ -240,16 +204,19 @@ class GameController {
         this.ai = new ConnectFourAI();
         this.humanIsP1 = true;
         this.gameOver = false;
-        
+        this.aiMoveTimer = null;
+        this.gameGeneration = 0;
         this.initUI();
         
         // Initialize WASM AI
         this.ai.init().then(() => {
             document.getElementById('loading').classList.add('hidden');
-            console.log('WASM AI initialized');
+            console.log('WASM AI worker initialized');
+            if (!this.humanIsP1 && this.game.moves === 0) this.scheduleAIMove();
         }).catch((error) => {
             console.error('WASM initialization failed:', error);
             document.getElementById('loading').classList.add('hidden');
+            this.turnInfo.textContent = 'AI unavailable — reload to retry';
         });
     }
 
@@ -303,7 +270,7 @@ class GameController {
         this.makeMove(col);
         
         if (!this.game.gameOver) {
-            setTimeout(() => this.aiMove(), 100);
+            this.scheduleAIMove();
         }
     }
 
@@ -329,11 +296,37 @@ class GameController {
         }
     }
 
-    aiMove() {
+    scheduleAIMove() {
+        if (this.aiMoveTimer !== null) clearTimeout(this.aiMoveTimer);
+        this.aiMoveTimer = setTimeout(() => {
+            this.aiMoveTimer = null;
+            this.aiMove();
+        }, 50);
+    }
+
+    async aiMove() {
         if (this.game.gameOver) return;
-        
-        const col = this.ai.getBestMove(this.game);
-        this.makeMove(col);
+        const generation = this.gameGeneration;
+
+        try {
+            // init() is shared with the startup path and resolves only when WASM and assets are ready.
+            await this.ai.init();
+            if (generation !== this.gameGeneration || this.game.gameOver) return;
+
+            const col = await this.ai.getBestMove(this.game);
+            // A new game/order change may have happened while the worker was searching.
+            if (generation !== this.gameGeneration || this.game.gameOver) return;
+
+            if (!Number.isInteger(col) || col < 0 || col >= COLS || !this.game.canPlay(col)) {
+                throw new Error('AI returned an invalid move');
+            }
+            this.makeMove(col);
+        } catch (error) {
+            if (generation === this.gameGeneration && !this.game.gameOver) {
+                console.error('AI move failed:', error);
+                this.turnInfo.textContent = 'AI unavailable — reload to retry';
+            }
+        }
     }
 
     updateBoard() {
@@ -358,12 +351,17 @@ class GameController {
     }
 
     newGame() {
+        this.gameGeneration++;
+        if (this.aiMoveTimer !== null) {
+            clearTimeout(this.aiMoveTimer);
+            this.aiMoveTimer = null;
+        }
         this.game.reset();
         this.updateBoard();
         this.turnInfo.textContent = this.humanIsP1 ? 'Your turn' : 'AI thinking...';
         
         if (!this.humanIsP1) {
-            setTimeout(() => this.aiMove(), 100);
+            this.scheduleAIMove();
         }
     }
 

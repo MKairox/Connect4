@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: wasm-${{ github.ref }}
@@ -70,3 +70,16 @@ jobs:
             index.html
           if-no-files-found: error
           retention-days: 14
+
+      # Keep the checked-in files served by static hosting in sync with the
+      # exact WASM build that passed the native and browser tests above.
+      - name: Publish verified WASM artifacts to main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add connect4_clean.js connect4_clean.wasm
+          if ! git diff --cached --quiet; then
+            git commit -m "Update verified WebAssembly artifacts"
+            git push
+          fi

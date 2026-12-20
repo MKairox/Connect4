@@ -62,7 +62,9 @@ const { chromium } = require(path.join(process.env.PLAYWRIGHT_NODE_MODULES || ''
 
         await page.locator('#new-game-btn').click();
         await page.waitForFunction(
-            () => document.querySelectorAll('.cell.player1, .cell.player2').length === 0
+            () => document.querySelectorAll('.cell.player1, .cell.player2').length === 0,
+            null,
+            { timeout: 10000 }
         );
 
         assert.deepEqual(pageErrors, [], `Browser runtime errors: ${pageErrors.join('; ')}\\nConsole: ${browserConsole.join('\\n')}\\nFailed requests: ${failedRequests.join('\\n')}`);

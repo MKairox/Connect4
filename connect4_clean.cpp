@@ -4,7 +4,7 @@
 
 // Only PC-specific code (windows.h, console I/O) removed
 
-// Compile: emcc connect4_clean.cpp -O3 -s WASM=1 -s ALLOW_MEMORY_GROWTH=1 -s TOTAL_MEMORY=2147483648 -s EXPORTED_FUNCTIONS=_init_ai,_load_book,_load_cache,_get_best_move,_reset_game,_play_move,_get_cell,_is_game_over,_get_winner -s EXPORTED_RUNTIME_METHODS=ccall,cwrap -o connect4_clean.js
+// Build flags are maintained in .github/workflows/build-wasm.yml.
 
 
 
@@ -23,6 +23,7 @@
 #include <climits>
 
 #include <unordered_map>
+#include <limits>
 
 
 
@@ -164,11 +165,11 @@ struct TT {
 
     static constexpr size_t ENTRY_BYTES = sizeof(Entry);
 
-    static constexpr size_t HASH_BITS   = 28;
+    static constexpr size_t HASH_BITS   = 21;
 
     static constexpr size_t N           = size_t(1) << HASH_BITS;
 
-    static constexpr size_t TABLE_BYTES = N * ENTRY_BYTES;  // ~2 GiB
+    static constexpr size_t TABLE_BYTES = N * ENTRY_BYTES;  // ~16 MiB
 
     std::vector<Entry> t;
 
@@ -294,7 +295,7 @@ struct Book {
 
         if ((n % 2) == 0) return n == 2;
 
-        for (size_t d = 3; d * d <= n; d += 2) {
+        for (size_t d = 3; d <= n / d; d += 2) {
 
             if ((n % d) == 0) return false;
 
@@ -312,7 +313,10 @@ struct Book {
 
         if ((n % 2) == 0) n++;
 
-        while (!is_prime(n)) n += 2;
+        while (!is_prime(n)) {
+            if (n > std::numeric_limits<size_t>::max() - 2) return 0;
+            n += 2;
+        }
 
         return n;
 
@@ -380,11 +384,12 @@ struct Book {
 
         if (val_bytes != 1) return false;
 
-        if (log_size < 1 || log_size > 40) return false;
+        if (log_size < 1 || log_size > 24) return false;
 
-
-
-        sz = next_prime(size_t(1) << log_size);
+        const uint64_t base_count = uint64_t{1} << log_size;
+        if (base_count > (uint64_t{1} << 24)) return false;
+        sz = next_prime(static_cast<size_t>(base_count));
+        if (sz == 0 || sz > (64u * 1024u * 1024u - 6u) / (key_bytes + val_bytes)) return false;
 
 
 
@@ -394,7 +399,7 @@ struct Book {
 
         long long expected_sz = 6LL + (long long)sz * key_bytes + (long long)sz * val_bytes;
 
-        if (file_sz != expected_sz) {
+        if (file_sz < 6 || file_sz > 64LL * 1024LL * 1024LL || file_sz != expected_sz) {
 
             reset();
 
@@ -430,7 +435,7 @@ struct Book {
 
         reset();
 
-        if (size < 6) return false;
+        if (data == nullptr || size < 6 || size > 64u * 1024u * 1024u) return false;
 
 
 
@@ -456,15 +461,15 @@ struct Book {
 
         if (val_bytes != 1) return false;
 
-        if (log_size < 1 || log_size > 40) return false;
+        if (log_size < 1 || log_size > 24) return false;
 
+        const uint64_t base_count = uint64_t{1} << log_size;
+        if (base_count > (uint64_t{1} << 24)) return false;
+        sz = next_prime(static_cast<size_t>(base_count));
+        if (sz == 0 || sz > (64u * 1024u * 1024u - 6u) / (key_bytes + val_bytes)) return false;
 
-
-        sz = next_prime(size_t(1) << log_size);
-
-
-
-        size_t expected_sz = 6 + sz * key_bytes + sz * val_bytes;
+        const size_t payload_size = sz * static_cast<size_t>(key_bytes + val_bytes);
+        const size_t expected_sz = 6u + payload_size;
 
         if (size != expected_sz) {
 
@@ -613,58 +618,38 @@ static bool load_persistent_override(const std::string &path) {
 
 
 static bool load_persistent_override_from_memory(const uint8_t* data, size_t size) {
+    if (data == nullptr || size < 16) return false;
 
-    if (size < 16) return false; // magic(4) + version(4) + count(8)
-
-    
-
-    const uint8_t* p = data;
-
-    uint32_t magic = *(uint32_t*)p; p += 4;
-
-    uint32_t version = *(uint32_t*)p; p += 4;
-
-    uint64_t count = *(uint64_t*)p; p += 8;
-
-    
+    uint32_t magic = 0;
+    uint32_t version = 0;
+    uint64_t count = 0;
+    memcpy(&magic, data, sizeof(magic));
+    memcpy(&version, data + 4, sizeof(version));
+    memcpy(&count, data + 8, sizeof(count));
 
     if (magic != 0x34434643u || version != 1u) return false;
-
     if (count > PERSIST_MAX_ENTRIES) return false;
+    if (count > (size - 16u) / 9u || size != 16u + static_cast<size_t>(count) * 9u) return false;
 
-    
+    // Parse into a temporary map so malformed input never partially replaces live state.
+    std::unordered_map<uint64_t, int> parsed;
+    if (count > 1000) parsed.reserve(static_cast<size_t>(count));
 
-    size_t expected_size = 16 + count * 9; // 16 header + 9 bytes per entry (8 key + 1 value)
-
-    if (size != expected_size) return false;
-
-    
-
-    g_opening_override.clear();
-
-    if (count > 1000) g_opening_override.reserve((size_t)count);
-
-    
-
+    const uint8_t* p = data + 16;
     for (uint64_t i = 0; i < count; i++) {
-
-        uint64_t k = *(uint64_t*)p; p += 8;
-
-        int8_t v = *(int8_t*)p; p += 1;
-
-        g_opening_override[k] = (int)v;
-
+        uint64_t k = 0;
+        int8_t v = 0;
+        memcpy(&k, p, sizeof(k));
+        p += sizeof(k);
+        memcpy(&v, p, sizeof(v));
+        p += sizeof(v);
+        parsed[k] = static_cast<int>(v);
     }
 
-    
-
+    g_opening_override.swap(parsed);
     g_persist_dirty = false;
-
     return true;
-
 }
-
-
 
 static bool save_persistent_override(const std::string &path) {
 
@@ -1102,6 +1087,8 @@ struct Game {
 
     bool play(int col) {
 
+        if (game_over || col < 0 || col >= COLS || !can_play(col)) return false;
+
         uint64_t &cur = p1_turn() ? pos1 : pos2;
 
         uint64_t np = (mask + bot(col)) & cmask(col);
@@ -1134,9 +1121,14 @@ struct Game {
 
     }
 
-    bool can_play(int col) const { return !(mask & top(col)) && col >= 0 && col < COLS; }
+    bool can_play(int col) const {
+        if (col < 0 || col >= COLS) return false;
+        return !(mask & top(col));
+    }
 
     int cell(int row, int col) const {
+
+        if (row < 0 || row >= ROWS || col < 0 || col >= COLS) return -1;
 
         uint64_t bit = 1ULL << (col*H + (ROWS-1-row));
 
@@ -1287,6 +1279,8 @@ extern "C" {
     
 
     int get_best_move(uint32_t pos1_low, uint32_t pos1_high, uint32_t pos2_low, uint32_t pos2_high, uint32_t mask_low, uint32_t mask_high, int moves) {
+
+        if (moves < 0 || moves > ROWS * COLS) return -1;
 
         // Recombine 64-bit values
 

@@ -6,7 +6,15 @@ const { chromium } = require(path.join(process.env.PLAYWRIGHT_NODE_MODULES || ''
     const browser = await chromium.launch({ headless: true });
     const page = await browser.newPage();
     const pageErrors = [];
+    const browserConsole = [];
+    const failedRequests = [];
     page.on('pageerror', error => pageErrors.push(error.message));
+    page.on('console', message => browserConsole.push(`page ${message.type()}: ${message.text()}`));
+    page.on('requestfailed', request => failedRequests.push(`${request.url()}: ${request.failure()?.errorText || 'failed'}`));
+    page.on('worker', worker => {
+        worker.on('console', message => browserConsole.push(`worker ${message.type()}: ${message.text()}`));
+        worker.on('pageerror', error => pageErrors.push(`worker: ${error.message}`));
+    });
 
     try {
         await page.goto('http://127.0.0.1:4173/', { waitUntil: 'networkidle' });
@@ -16,7 +24,9 @@ const { chromium } = require(path.join(process.env.PLAYWRIGHT_NODE_MODULES || ''
         );
 
         const startupText = await page.locator('#turn-info').textContent();
-        assert.ok(!/unavailable|failed/i.test(startupText || ''), `AI startup failed: ${startupText}`);
+        if (/unavailable|failed/i.test(startupText || '')) {
+            throw new Error(`AI startup failed: ${startupText}\\nConsole: ${browserConsole.join('\\n')}\\nPage errors: ${pageErrors.join('\\n')}\\nFailed requests: ${failedRequests.join('\\n')}`);
+        }
 
         // Human opens in the fourth column; the worker must answer with a legal move.
         await page.locator('#column-buttons .column-btn').nth(3).click();
@@ -44,7 +54,7 @@ const { chromium } = require(path.join(process.env.PLAYWRIGHT_NODE_MODULES || ''
             () => document.querySelectorAll('.cell.player1, .cell.player2').length === 0
         );
 
-        assert.deepEqual(pageErrors, [], `Browser runtime errors: ${pageErrors.join('; ')}`);
+        assert.deepEqual(pageErrors, [], `Browser runtime errors: ${pageErrors.join('; ')}\\nConsole: ${browserConsole.join('\\n')}\\nFailed requests: ${failedRequests.join('\\n')}`);
         console.log('Browser smoke test passed: WASM worker, human move, AI reply, reset, AI-first.');
     } finally {
         await browser.close();

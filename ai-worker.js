@@ -58,13 +58,19 @@ async function loadAssetIntoWasm(url, limit, loader) {
     try {
         // Refresh HEAPU8 after allocation because memory growth can replace the view.
         if (ptr + bytes.length > wasmModule.HEAPU8.length) throw new Error('WASM heap bounds check failed');
-        Module.HEAPU8.set(bytes, ptr);
+        wasmModule.HEAPU8.set(bytes, ptr);
         if (loader(ptr, bytes.length) !== 1) throw new Error(`Invalid asset: ${url}`);
         return true;
     } finally {
         free(ptr);
     }
 }
+
+function resultsToAssetStatus() {
+    return wasmAssetStatus;
+}
+
+let wasmAssetStatus = null;
 
 async function initialize() {
     if (wasmReady) return wasmReady;
@@ -99,9 +105,12 @@ async function initialize() {
             loadAssetIntoWasm('7x6.book', 48 * 1024 * 1024, loadBookFromMemory),
             loadAssetIntoWasm('opening_override.bin', 8 * 1024 * 1024, loadCacheFromMemory)
         ]);
-        for (const result of results) {
-            if (result.status === 'rejected') console.warn('Optional AI asset unavailable:', result.reason);
-        }
+        const assetStatus = results.map((result) => result.status === 'fulfilled'
+            ? { loaded: result.value === true }
+            : { loaded: false, error: result.reason?.message || String(result.reason) });
+        wasmAssetStatus = assetStatus;
+        console.info('WASM assets:', assetStatus);
+        self.postMessage({ type: 'worker-assets', assets: assetStatus });
     })();
     return wasmReady;
 }
@@ -116,7 +125,7 @@ self.addEventListener('message', async (event) => {
     if (message.type === 'init') {
         try {
             await initialize();
-            self.postMessage({ type: 'ready' });
+            self.postMessage({ type: 'ready', assets: resultsToAssetStatus() });
         } catch (error) {
             self.postMessage({ type: 'init-error', error: error.message || String(error) });
         }

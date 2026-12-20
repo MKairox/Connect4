@@ -69,20 +69,19 @@ async function loadAssetIntoWasm(url, limit, loader) {
 async function initialize() {
     if (wasmReady) return wasmReady;
     wasmReady = (async () => {
-        // The classic Emscripten glue defines the global Module in this worker scope.
-        importScripts('wasm-config.js', 'connect4_clean.js');
-
-        await new Promise((resolve, reject) => {
-            if (Module.calledRun) resolve();
-            else {
-                const previous = Module.onRuntimeInitialized;
-                Module.onRuntimeInitialized = () => {
-                    if (typeof previous === 'function') previous();
-                    resolve();
-                };
-                Module.onAbort = (reason) => reject(new Error(String(reason || 'WASM runtime aborted')));
-            }
+        // Install runtime hooks before loading Emscripten glue; noInitialRun prevents main().
+        let resolveRuntime;
+        let rejectRuntime;
+        const runtimeReady = new Promise((resolve, reject) => {
+            resolveRuntime = resolve;
+            rejectRuntime = reject;
         });
+        self.Module = {
+            onRuntimeInitialized: () => resolveRuntime(),
+            onAbort: (reason) => rejectRuntime(new Error(String(reason || 'WASM runtime aborted')))
+        };
+        importScripts('wasm-config.js', 'connect4_clean.js');
+        await runtimeReady;
 
         const cwrap = Module.cwrap;
         malloc = cwrap('malloc', 'number', ['number']);

@@ -2,5 +2,6 @@
 var Module = {
     locateFile: function (file) {
         return file;
-    }
+    },
+    noInitialRun: true
 };

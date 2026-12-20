@@ -743,10 +743,13 @@ static int evaluate_position(uint64_t pos, uint64_t mask) {
 
 static int negamax(uint64_t pos, uint64_t mask, int moves, int alpha, int beta, int max_depth) {
     if (g_search_aborted) return 0;
-    if (++g_search_nodes > SEARCH_NODE_BUDGET) {
+    // Check before incrementing so the counter never records a node beyond
+    // the configured hard budget (including the first aborted node).
+    if (g_search_nodes >= SEARCH_NODE_BUDGET) {
         g_search_aborted = true;
         return evaluate_position(pos, mask);
     }
+    ++g_search_nodes;
 
     const uint64_t winning = win_pos(pos, mask);
     if (possible(mask) & winning) return (ROWS * COLS + 1 - moves) / 2;

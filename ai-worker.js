@@ -96,7 +96,14 @@ async function initialize() {
         free = cwrap('free', null, ['number']);
         loadBookFromMemory = cwrap('load_book_from_memory', 'number', ['number', 'number']);
         loadCacheFromMemory = cwrap('load_cache_from_memory', 'number', ['number', 'number']);
-        getLastSearchNodes = cwrap('get_last_search_nodes', 'number', []);
+        // Search-node telemetry is optional: older committed WASM builds do not export it.
+        // It must never prevent the engine itself from initializing.
+        try {
+            getLastSearchNodes = cwrap('get_last_search_nodes', 'number', []);
+        } catch (error) {
+            getLastSearchNodes = null;
+            console.warn('WASM build has no search-node telemetry export:', error.message || error);
+        }
         getBestMove = cwrap('get_best_move', 'number',
             ['number', 'number', 'number', 'number', 'number', 'number', 'number']);
 
@@ -146,7 +153,7 @@ self.addEventListener('message', async (event) => {
         const startedAt = performance.now();
         const col = getBestMove(p1[0], p1[1], p2[0], p2[1], mask[0], mask[1], moves);
         const elapsedMs = performance.now() - startedAt;
-        const nodes = getLastSearchNodes();
+        const nodes = getLastSearchNodes ? getLastSearchNodes() : null;
         self.postMessage({ type: 'move', id: message.id, col, elapsedMs, nodes });
     } catch (error) {
         self.postMessage({ type: 'error', id: message.id, error: error.message || String(error) });

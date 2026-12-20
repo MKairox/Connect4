@@ -49,10 +49,32 @@ static inline uint64_t cmask(int c) { return ((1ULL<<ROWS)-1ULL) << (c*H); }
 
 static uint64_t BOT_ROW = 0, FULL = 0;
 
-static void init_masks() {
+static uint64_t g_win_windows[69] = {};
+static int g_win_window_count = 0;
 
+static void init_masks() {
+    BOT_ROW = 0;
+    FULL = 0;
     for (int c = 0; c < COLS; c++) { BOT_ROW |= bot(c); FULL |= cmask(c); }
 
+    // Precompute the 69 possible four-in-a-row windows once.
+    g_win_window_count = 0;
+    static constexpr int dc[4] = {1, 0, 1, 1};
+    static constexpr int dr[4] = {0, 1, 1, -1};
+    for (int c = 0; c < COLS; c++) {
+        for (int r = 0; r < ROWS; r++) {
+            for (int d = 0; d < 4; d++) {
+                const int end_c = c + 3 * dc[d];
+                const int end_r = r + 3 * dr[d];
+                if (end_c < 0 || end_c >= COLS || end_r < 0 || end_r >= ROWS) continue;
+                uint64_t window = 0;
+                for (int k = 0; k < 4; k++) {
+                    window |= uint64_t{1} << ((c + k * dc[d]) * H + (r + k * dr[d]));
+                }
+                g_win_windows[g_win_window_count++] = window;
+            }
+        }
+    }
 }
 
 
@@ -161,42 +183,39 @@ static inline uint64_t possible_non_losing(uint64_t pos, uint64_t mask) {
 
 struct TT {
 
-    struct Entry { uint32_t key; int8_t lb, ub; };
+    // Depth is required because a shallow heuristic result is not an exact bound
+    // for a deeper iterative-deepening search. The entry remains 8 bytes.
+    struct Entry { uint32_t key; int8_t lb, ub; uint8_t depth; uint8_t reserved; };
 
     static constexpr size_t ENTRY_BYTES = sizeof(Entry);
-
-    static constexpr size_t HASH_BITS   = 21;
-
-    static constexpr size_t N           = size_t(1) << HASH_BITS;
-
-    static constexpr size_t TABLE_BYTES = N * ENTRY_BYTES;  // ~16 MiB
+    static constexpr size_t HASH_BITS = 21;
+    static constexpr size_t N = size_t(1) << HASH_BITS;
+    static constexpr size_t TABLE_BYTES = N * ENTRY_BYTES;
 
     std::vector<Entry> t;
 
     TT() : t(N) { clear(); }
-
     void clear() { memset(t.data(), 0, t.size() * sizeof(Entry)); }
 
-    bool get(uint64_t k, int &lb, int &ub) const {
-
-        const Entry &e = t[k & (N-1)];
-
-        if (e.key == uint32_t(k >> 24)) { lb = e.lb; ub = e.ub; return true; }
-
+    bool get(uint64_t k, int depth, int &lb, int &ub) const {
+        const Entry &e = t[k & (N - 1)];
+        if (e.key == uint32_t(k >> 24) && e.depth >= depth) {
+            lb = e.lb;
+            ub = e.ub;
+            return true;
+        }
         return false;
-
     }
 
-    void put(uint64_t k, int lb, int ub) {
-
-        Entry &e = t[k & (N-1)];
-
-        e.key = uint32_t(k >> 24);
-
-        e.lb  = int8_t(lb);
-
-        e.ub  = int8_t(ub);
-
+    void put(uint64_t k, int depth, int lb, int ub) {
+        Entry &e = t[k & (N - 1)];
+        if (e.key != uint32_t(k >> 24) || depth >= e.depth) {
+            e.key = uint32_t(k >> 24);
+            e.lb = int8_t(lb);
+            e.ub = int8_t(ub);
+            e.depth = static_cast<uint8_t>(depth > 255 ? 255 : depth);
+            e.reserved = 0;
+        }
     }
 
 } g_tt;
@@ -683,367 +702,252 @@ static bool save_persistent_override(const std::string &path) {
 
 
 
-// negamax solver - EXACTLY SAME AS PC VERSION
+// Bounded iterative-deepening search.
+// Exact full-game solving is too expensive for an interactive browser game.
+static uint32_t g_search_nodes = 0;
+static uint32_t g_last_search_nodes = 0;
+static constexpr uint32_t SEARCH_NODE_BUDGET = 150000;
+static bool g_search_aborted = false;
 
-static int negamax(uint64_t pos, uint64_t mask, int moves, int alpha, int beta, int max_depth = 42) {
+static int evaluate_position(uint64_t pos, uint64_t mask) {
+    const uint64_t opponent = mask ^ pos;
+    int score = 0;
 
-    uint64_t w = win_pos(pos, mask);
-
-    if (possible(mask) & w) return (ROWS*COLS+1-moves)/2;
-
-    if (moves == ROWS*COLS) return 0;
-
-    if (moves >= max_depth) return 0;
-
-    uint64_t non_losing = possible_non_losing(pos, mask);
-
-    if (!non_losing) return -(ROWS*COLS-moves)/2;
-
-
-
-    int max_score = (ROWS * COLS - 1 - moves) / 2;
-
-    if (beta > max_score) { beta = max_score; if (alpha >= beta) return beta; }
-
-    int min_score = -((ROWS * COLS - 2 - moves) / 2);
-
-    if (alpha < min_score) { alpha = min_score; if (alpha >= beta) return alpha; }
-
-    uint64_t k = tt_key(pos, mask);
-
-    {
-
-        int lb, ub;
-
-        if (g_tt.get(k, lb, ub)) {
-
-            if (lb >= beta)  return lb;
-
-            if (ub <= alpha) return ub;
-
-            if (lb > alpha)  alpha = lb;
-
-            if (ub < beta)   beta  = ub;
-
-        }
-
+    // Prefer central control; the middle columns participate in more winning lines.
+    for (int c = 0; c < COLS; c++) {
+        const int weight = 3 - (c > 3 ? c - 3 : 3 - c);
+        const uint64_t column = cmask(c);
+        score += __builtin_popcountll(pos & column) * weight * 2;
+        score -= __builtin_popcountll(opponent & column) * weight * 2;
     }
 
-    int orig_alpha = alpha;
-
-    struct MoveHint { int col; int hint; } move_list[COLS];
-
-    int nc = 0;
-
-    int d = moves % 43;
-
-    for (int c : ORDER) {
-
-        if (!(non_losing & cmask(c))) continue;
-
-        int hint = history_score[c];
-
-        if (c == killer_moves[d][0]) hint = 50;
-
-        else if (c == killer_moves[d][1]) hint = 40;
-
-        move_list[nc++] = {c, hint};
-
+    // Score open four-cell windows. Tactical wins and forced blocks are handled
+    // separately by the move generator, so this is a bounded positional estimate.
+    for (int i = 0; i < g_win_window_count; i++) {
+        const uint64_t window = g_win_windows[i];
+        const int own = __builtin_popcountll(pos & window);
+        const int other = __builtin_popcountll(opponent & window);
+        if (own && other) continue;
+        if (own == 3) score += 9;
+        else if (own == 2) score += 3;
+        else if (own == 1) score += 1;
+        if (other == 3) score -= 11;
+        else if (other == 2) score -= 4;
+        else if (other == 1) score -= 1;
     }
 
-    for (int i = 1; i < nc; i++) {
-
-        MoveHint key = move_list[i];
-
-        int j = i - 1;
-
-        while (j >= 0 && move_list[j].hint < key.hint) {
-
-            move_list[j+1] = move_list[j];
-
-            j--;
-
-        }
-
-        move_list[j+1] = key;
-
-    }
-
-    int best = -(ROWS*COLS);
-
-    for (int i = 0; i < nc; i++) {
-
-        int c = move_list[i].col;
-
-        uint64_t np = (mask+bot(c)) & cmask(c);
-
-        uint64_t npos = mask ^ pos;
-
-        uint64_t nmask = mask | np;
-
-        int s;
-
-        if (i == 0 || alpha + 1 >= beta) {
-
-            s = -negamax(npos, nmask, moves + 1, -beta, -alpha, max_depth);
-
-        } else {
-
-            s = -negamax(npos, nmask, moves + 1, -alpha - 1, -alpha, max_depth);
-
-            if (s > alpha && s < beta)
-
-                s = -negamax(npos, nmask, moves + 1, -beta, -alpha, max_depth);
-
-        }
-
-        if (s > best) best = s;
-
-        if (s > alpha) alpha = s;
-
-        if (alpha >= beta) {
-
-            int d = moves % 43;
-
-            if (c != killer_moves[d][0]) {
-
-                killer_moves[d][1] = killer_moves[d][0];
-
-                killer_moves[d][0] = c;
-
-            }
-
-            history_score[c] += (moves + 1) * (moves + 1);
-
-            break;
-
-        }
-
-    }
-
-    if (best <= orig_alpha) g_tt.put(k, -(ROWS*COLS), best);
-
-    else if (best >= beta)  g_tt.put(k, best, ROWS*COLS);
-
-    else                    g_tt.put(k, best, best);
-
-    return best;
-
+    if (score > 18) return 18;
+    if (score < -18) return -18;
+    return score;
 }
 
+static int negamax(uint64_t pos, uint64_t mask, int moves, int alpha, int beta, int max_depth) {
+    if (g_search_aborted) return 0;
+    if (++g_search_nodes > SEARCH_NODE_BUDGET) {
+        g_search_aborted = true;
+        return evaluate_position(pos, mask);
+    }
 
+    const uint64_t winning = win_pos(pos, mask);
+    if (possible(mask) & winning) return (ROWS * COLS + 1 - moves) / 2;
+    if (moves == ROWS * COLS) return 0;
 
-// get_best_move - EXACTLY SAME AS PC VERSION
+    const uint64_t non_losing = possible_non_losing(pos, mask);
+    if (!non_losing) return -(ROWS * COLS - moves) / 2;
+
+    if (moves >= max_depth) {
+        const int estimate = evaluate_position(pos, mask);
+        const int max_score = (ROWS * COLS - 1 - moves) / 2;
+        const int min_score = -((ROWS * COLS - 2 - moves) / 2);
+        return std::max(min_score, std::min(max_score, estimate));
+    }
+
+    const int max_score = (ROWS * COLS - 1 - moves) / 2;
+    if (beta > max_score) {
+        beta = max_score;
+        if (alpha >= beta) return beta;
+    }
+    const int min_score = -((ROWS * COLS - 2 - moves) / 2);
+    if (alpha < min_score) {
+        alpha = min_score;
+        if (alpha >= beta) return alpha;
+    }
+
+    const uint64_t key = tt_key(pos, mask);
+    const int remaining_depth = max_depth - moves;
+    int lower, upper;
+    if (g_tt.get(key, remaining_depth, lower, upper)) {
+        if (lower >= beta) return lower;
+        if (upper <= alpha) return upper;
+        if (lower > alpha) alpha = lower;
+        if (upper < beta) beta = upper;
+    }
+
+    const int original_alpha = alpha;
+    struct MoveHint { int col; int hint; } move_list[COLS];
+    int move_count = 0;
+    const int ply = moves % 43;
+
+    for (int c : ORDER) {
+        if (!(non_losing & cmask(c))) continue;
+        int hint = history_score[c];
+        if (c == killer_moves[ply][0]) hint += 100000;
+        else if (c == killer_moves[ply][1]) hint += 50000;
+        move_list[move_count++] = {c, hint};
+    }
+
+    for (int i = 1; i < move_count; i++) {
+        const MoveHint current = move_list[i];
+        int j = i - 1;
+        while (j >= 0 && move_list[j].hint < current.hint) {
+            move_list[j + 1] = move_list[j];
+            --j;
+        }
+        move_list[j + 1] = current;
+    }
+
+    int best = -(ROWS * COLS);
+    for (int i = 0; i < move_count; i++) {
+        const int c = move_list[i].col;
+        const uint64_t next_piece = (mask + bot(c)) & cmask(c);
+        const uint64_t next_pos = mask ^ pos;
+        const uint64_t next_mask = mask | next_piece;
+
+        int score;
+        if (i == 0 || alpha + 1 >= beta) {
+            score = -negamax(next_pos, next_mask, moves + 1, -beta, -alpha, max_depth);
+        } else {
+            score = -negamax(next_pos, next_mask, moves + 1, -alpha - 1, -alpha, max_depth);
+            if (!g_search_aborted && score > alpha && score < beta) {
+                score = -negamax(next_pos, next_mask, moves + 1, -beta, -alpha, max_depth);
+            }
+        }
+        if (g_search_aborted) return 0;
+
+        if (score > best) best = score;
+        if (score > alpha) alpha = score;
+        if (alpha >= beta) {
+            if (c != killer_moves[ply][0]) {
+                killer_moves[ply][1] = killer_moves[ply][0];
+                killer_moves[ply][0] = c;
+            }
+            history_score[c] += (moves + 1) * (moves + 1);
+            break;
+        }
+    }
+
+    if (best <= original_alpha) g_tt.put(key, remaining_depth, -(ROWS * COLS), best);
+    else if (best >= beta) g_tt.put(key, remaining_depth, best, ROWS * COLS);
+    else g_tt.put(key, remaining_depth, best, best);
+
+    return best;
+}
 
 static int get_best_move(uint64_t pos, uint64_t mask, int moves) {
+    g_search_nodes = 0;
+    g_last_search_nodes = 0;
+    g_search_aborted = false;
 
-    uint64_t w = win_pos(pos, mask), cw = possible(mask) & w;
+    const uint64_t my_wins = possible(mask) & win_pos(pos, mask);
+    if (my_wins) {
+        for (int c : ORDER) if (my_wins & cmask(c)) return c;
+    }
 
-    if (cw) for (int c : ORDER) if (cw & cmask(c)) return c;
-
-
-
-    uint64_t opp = mask^pos, ow = win_pos(opp, mask);
-
-    uint64_t forced = possible(mask) & ow;
-
-    if (forced && !(forced & (forced-1)))
-
-        for (int c : ORDER) if (forced & cmask(c)) return c;
-
-
+    const uint64_t opponent = mask ^ pos;
+    const uint64_t opponent_wins = possible(mask) & win_pos(opponent, mask);
+    if (opponent_wins && !(opponent_wins & (opponent_wins - 1))) {
+        for (int c : ORDER) if (opponent_wins & cmask(c)) return c;
+    }
 
     if (moves == 0) return 3;
 
-
-
-    int scores[COLS]; bool valid[COLS] = {};
-
-    int best_score = INT_MIN;
-
+    int scores[COLS];
+    bool valid[COLS] = {};
+    int legal_count = 0;
     int best_book_score = INT_MIN;
-
     int best_book_col = -1;
-
-    int missing[COLS]; int miss_count = 0;
-
-
+    int missing_count = 0;
+    int missing[COLS];
+    int fallback_col = -1;
 
     for (int c : ORDER) {
-
         if (!can_play(mask, c)) continue;
+        if (fallback_col < 0) fallback_col = c;
+        ++legal_count;
 
-        uint64_t np  = (mask + bot(c)) & cmask(c);
-
-        uint64_t nm  = mask | np;
-
-        uint64_t nps = mask ^ pos;
-
-        uint64_t ck3 = key3(nps, nm);
-
-        auto override_it = g_opening_override.find(ck3);
+        const uint64_t next_piece = (mask + bot(c)) & cmask(c);
+        const uint64_t next_mask = mask | next_piece;
+        const uint64_t next_opponent = mask ^ pos;
+        const uint64_t book_key = key3(next_opponent, next_mask);
+        const auto override_it = g_opening_override.find(book_key);
 
         if (override_it != g_opening_override.end()) {
-
             scores[c] = override_it->second;
-
-            if (scores[c] > best_book_score) {
-
-                best_book_score = scores[c];
-
-                best_book_col = c;
-
-            }
-
-            if (scores[c] > best_score) best_score = scores[c];
-
         } else {
-
-            BookProbe probe = g_book.probe(ck3, moves + 1);
-
-            if (probe.hit) {
-
-                scores[c] = -probe.score;
-
-                if (scores[c] > best_book_score) {
-
-                    best_book_score = scores[c];
-
-                    best_book_col = c;
-
-                }
-
-                if (scores[c] > best_score) best_score = scores[c];
-
-            } else {
-
+            const BookProbe probe = g_book.probe(book_key, moves + 1);
+            if (probe.hit) scores[c] = -probe.score;
+            else {
                 scores[c] = INT_MIN;
+                missing[missing_count++] = c;
+            }
+        }
 
-                missing[miss_count++] = c;
+        if (scores[c] != INT_MIN && scores[c] > best_book_score) {
+            best_book_score = scores[c];
+            best_book_col = c;
+        }
+        valid[c] = true;
+    }
 
+    if (legal_count == 0) return -1;
+    if (missing_count == 0 || best_book_score > 0) {
+        g_last_search_nodes = g_search_nodes;
+        return best_book_col >= 0 ? best_book_col : fallback_col;
+    }
+
+    // Keep a legal, centre-biased move ready even if the node budget is exhausted
+    // before the first full iteration finishes.
+    int best_move = best_book_col >= 0 ? best_book_col : fallback_col;
+    static constexpr int ITERATION_DEPTHS[] = {4, 6, 8, 10, 12};
+
+    for (int depth : ITERATION_DEPTHS) {
+        if (moves + depth + 1 >= ROWS * COLS + 1) depth = ROWS * COLS - moves - 1;
+        if (depth <= 0) break;
+
+        int iteration_best_score = INT_MIN;
+        int iteration_best_move = -1;
+        int alpha = -22;
+        const int beta = 22;
+        const int max_depth = moves + depth + 1;
+
+        for (int c : ORDER) {
+            if (!valid[c]) continue;
+            int score = scores[c];
+
+            if (score == INT_MIN) {
+                const uint64_t next_piece = (mask + bot(c)) & cmask(c);
+                const uint64_t next_mask = mask | next_piece;
+                const uint64_t next_opponent = mask ^ pos;
+                score = -negamax(next_opponent, next_mask, moves + 1, -beta, -alpha, max_depth);
+                if (g_search_aborted) break;
             }
 
+            if (score > iteration_best_score) {
+                iteration_best_score = score;
+                iteration_best_move = c;
+            }
+            if (score > alpha) alpha = score;
         }
 
-        valid[c] = true;
-
+        // Never publish a partially searched iteration. Keep the last complete
+        // result, or the legal fallback above, when the hard node budget is hit.
+        if (g_search_aborted) break;
+        if (iteration_best_move >= 0) best_move = iteration_best_move;
     }
 
-    if (miss_count == 0) {
-
-        for (int c : ORDER) if (valid[c] && scores[c] == best_score) return c;
-
-    }
-
-
-
-    if (best_book_score > 0 && best_book_col >= 0) {
-
-        for (int c : ORDER) if (valid[c] && scores[c] == best_book_score) return c;
-
-    }
-
-
-
-    int remaining = ROWS * COLS - moves;
-
-    int max_depth = moves + remaining;
-
-    int max_theoretical = (ROWS * COLS - 1 - moves) / 2;
-
-
-
-    if (best_score == max_theoretical) {
-
-        for (int c : ORDER) if (valid[c] && scores[c] == best_score) return c;
-
-    }
-
-
-
-    int alpha = (best_score == INT_MIN) ? -(ROWS * COLS) : best_score - 2;
-
-    int beta = (best_score == INT_MIN) ? max_theoretical : best_score + 2;
-
-    if (alpha < -(ROWS * COLS)) alpha = -(ROWS * COLS);
-
-    if (beta > max_theoretical) beta = max_theoretical;
-
-    if (alpha >= beta) {
-
-        for (int c : ORDER) if (valid[c] && scores[c] == best_score) return c;
-
-    }
-
-
-
-    int ordered_missing[COLS];
-
-    int ordered_count = 0;
-
-    for (int i = 0; i < miss_count; i++) {
-
-        int c = missing[i];
-
-        if (scores[c] != INT_MIN) ordered_missing[ordered_count++] = c;
-
-    }
-
-    for (int i = 0; i < miss_count; i++) {
-
-        int c = missing[i];
-
-        if (scores[c] == INT_MIN) ordered_missing[ordered_count++] = c;
-
-    }
-
-
-
-    for (int i = 0; i < ordered_count; i++) {
-
-        int c = ordered_missing[i];
-
-        uint64_t np = (mask + bot(c)) & cmask(c);
-
-        uint64_t nm = mask | np;
-
-        uint64_t nps = mask ^ pos;
-
-        int s = -negamax(nps, nm, moves + 1, -alpha - 1, -alpha, max_depth);
-
-        if (s > alpha) {
-
-            s = -negamax(nps, nm, moves + 1, -beta, -alpha, max_depth);
-
-        }
-
-        scores[c] = s;
-
-        if (moves + 1 <= g_book.depth + 10 && g_opening_override.size() < PERSIST_MAX_ENTRIES) {
-
-            g_opening_override[key3(nps, nm)] = s;
-
-            g_persist_dirty = true;
-
-        }
-
-        if (s > best_score) best_score = s;
-
-        if (s > alpha) alpha = s;
-
-        if (alpha >= beta) break;
-
-    }
-
-
-
-    for (int c : ORDER) if (valid[c] && scores[c] == best_score) return c;
-
-    return 3;
-
+    g_last_search_nodes = g_search_nodes;
+    return best_move;
 }
-
-
 
 // Game state - SAME AS PC VERSION
 
@@ -1255,6 +1159,10 @@ extern "C" {
     }
 
     
+
+    int get_last_search_nodes() {
+        return static_cast<int>(g_last_search_nodes);
+    }
 
     int get_best_move(uint32_t pos1_low, uint32_t pos1_high, uint32_t pos2_low, uint32_t pos2_high, uint32_t mask_low, uint32_t mask_high, int moves) {
 

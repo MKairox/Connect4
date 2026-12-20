@@ -40,6 +40,16 @@ jobs:
             -s EXPORTED_RUNTIME_METHODS='["ccall","cwrap"]' \
             -s MODULARIZE=0 \
             -o connect4_clean.js
+      - name: Install browser test dependencies
+        run: |
+          npm install --no-save playwright
+          npx playwright install --with-deps chromium
+      - name: Run browser smoke test
+        run: |
+          python3 -m http.server 4173 --bind 127.0.0.1 >/tmp/connect4-http.log 2>&1 &
+          SERVER_PID=$!
+          trap 'kill $SERVER_PID' EXIT
+          PLAYWRIGHT_NODE_MODULES="$PWD/node_modules" node tests/browser_smoke.cjs
       - name: Check generated artifacts
         run: |
           test -s connect4_clean.js

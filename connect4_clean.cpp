@@ -566,53 +566,39 @@ static constexpr size_t PERSIST_MAX_ENTRIES = 2'000'000;
 
 
 static bool load_persistent_override(const std::string &path) {
-
     std::ifstream f(path, std::ios::binary);
-
     if (!f) return false;
+
+    f.seekg(0, std::ios::end);
+    const std::streamoff file_size = f.tellg();
+    if (file_size < 16 || file_size > static_cast<std::streamoff>(16 + PERSIST_MAX_ENTRIES * 9)) return false;
+    f.seekg(0, std::ios::beg);
 
     uint32_t magic = 0;
-
     uint32_t version = 0;
-
     uint64_t count = 0;
-
-    f.read((char*)&magic, sizeof(magic));
-
-    f.read((char*)&version, sizeof(version));
-
-    f.read((char*)&count, sizeof(count));
-
-    if (!f) return false;
-
-    if (magic != 0x34434643u || version != 1u) return false; // "CFC4"
-
+    f.read(reinterpret_cast<char*>(&magic), sizeof(magic));
+    f.read(reinterpret_cast<char*>(&version), sizeof(version));
+    f.read(reinterpret_cast<char*>(&count), sizeof(count));
+    if (!f || magic != 0x34434643u || version != 1u) return false;
     if (count > PERSIST_MAX_ENTRIES) return false;
+    if (count > (static_cast<uint64_t>(file_size) - 16u) / 9u ||
+        file_size != static_cast<std::streamoff>(16u + count * 9u)) return false;
 
-    g_opening_override.clear();
-
-    if (count > 1000) g_opening_override.reserve((size_t)count);
-
+    std::unordered_map<uint64_t, int> parsed;
+    if (count > 1000) parsed.reserve(static_cast<size_t>(count));
     for (uint64_t i = 0; i < count; i++) {
-
-        uint64_t k = 0;
-
-        int8_t v = 0;
-
-        f.read((char*)&k, sizeof(k));
-
-        f.read((char*)&v, sizeof(v));
-
+        uint64_t key = 0;
+        int8_t value = 0;
+        f.read(reinterpret_cast<char*>(&key), sizeof(key));
+        f.read(reinterpret_cast<char*>(&value), sizeof(value));
         if (!f) return false;
-
-        g_opening_override[k] = (int)v;
-
+        parsed[key] = static_cast<int>(value);
     }
 
+    g_opening_override.swap(parsed);
     g_persist_dirty = false;
-
     return true;
-
 }
 
 
@@ -692,14 +678,6 @@ static bool save_persistent_override(const std::string &path) {
     if (ok) g_persist_dirty = false;
 
     return ok;
-
-}
-
-
-
-static int save_cache(const char* path) {
-
-    return save_persistent_override(path) ? 1 : 0;
 
 }
 

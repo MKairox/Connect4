@@ -99,6 +99,7 @@ class Game {
 class ConnectFourAI {
     constructor() {
         this.initialized = false;
+        this.initializing = null;
         this.init_ai = null;
         this.load_book = null;
         this.load_cache = null;
@@ -112,6 +113,12 @@ class ConnectFourAI {
     }
 
     async init() {
+        if (this.initializing) return this.initializing;
+        this.initializing = this._init();
+        return this.initializing;
+    }
+
+    async _init() {
         try {
             // Emscripten creates a global Module object, we need to wait for it to be ready
             if (typeof Module === 'undefined') {
@@ -146,68 +153,88 @@ class ConnectFourAI {
             
             this.init_ai();
             
-            // Load book and cache in parallel for faster loading
-            const [bookResponse, cacheResponse] = await Promise.all([
-                fetch('7x6.book'),
-                fetch('opening_override.bin')
-            ]);
-            
-            // Load book
-            try {
-                if (bookResponse.ok) {
-                    const bookData = await bookResponse.arrayBuffer();
-                    const bookDataArray = new Uint8Array(bookData);
-                    const bookPtr = this.malloc(bookDataArray.length);
-                    // Try different heap access methods
-                    if (Module.HEAP8) {
-                        for (let i = 0; i < bookDataArray.length; i++) {
-                            Module.HEAP8[bookPtr + i] = bookDataArray[i];
-                        }
-                    } else if (Module.HEAPU8) {
-                        for (let i = 0; i < bookDataArray.length; i++) {
-                            Module.HEAPU8[bookPtr + i] = bookDataArray[i];
-                        }
-                    } else if (Module.wasmMemory) {
-                        const heap = new Int8Array(Module.wasmMemory.buffer);
-                        for (let i = 0; i < bookDataArray.length; i++) {
-                            heap[bookPtr + i] = bookDataArray[i];
-                        }
-                    }
-                    this.load_book_from_memory(bookPtr, bookDataArray.length);
-                    this.free(bookPtr);
+            // Fetch only bounded assets. Stream responses to avoid buffering oversized files.
+            const loadAsset = async (url, maxBytes) => {
+                const response = await fetch(url, { cache: 'force-cache' });
+                if (!response.ok) throw new Error(`Asset request failed: ${url} (${response.status})`);
+
+                const declaredLength = Number(response.headers.get('content-length'));
+                if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+                    throw new Error(`Asset exceeds size limit: ${url}`);
                 }
-            } catch (e) {
-                // Book loading failed, AI will still work without it
-            }
-            
-            // Load cache
-            try {
-                if (cacheResponse.ok) {
-                    const cacheData = await cacheResponse.arrayBuffer();
-                    const cacheDataArray = new Uint8Array(cacheData);
-                    const cachePtr = this.malloc(cacheDataArray.length);
-                    // Try different heap access methods
-                    if (Module.HEAP8) {
-                        for (let i = 0; i < cacheDataArray.length; i++) {
-                            Module.HEAP8[cachePtr + i] = cacheDataArray[i];
-                        }
-                    } else if (Module.HEAPU8) {
-                        for (let i = 0; i < cacheDataArray.length; i++) {
-                            Module.HEAPU8[cachePtr + i] = cacheDataArray[i];
-                        }
-                    } else if (Module.wasmMemory) {
-                        const heap = new Int8Array(Module.wasmMemory.buffer);
-                        for (let i = 0; i < cacheDataArray.length; i++) {
-                            heap[cachePtr + i] = cacheDataArray[i];
-                        }
-                    }
-                    this.load_cache_from_memory(cachePtr, cacheDataArray.length);
-                    this.free(cachePtr);
+
+                if (!response.body || !response.body.getReader) {
+                    const buffer = await response.arrayBuffer();
+                    if (buffer.byteLength > maxBytes) throw new Error(`Asset exceeds size limit: ${url}`);
+                    return new Uint8Array(buffer);
                 }
-            } catch (e) {
-                // Cache loading failed, AI will still work without it
+
+                const reader = response.body.getReader();
+                const chunks = [];
+                let total = 0;
+                try {
+                    while (true) {
+                        const { done, value } = await reader.read();
+                        if (done) break;
+                        total += value.byteLength;
+                        if (total > maxBytes) {
+                            await reader.cancel();
+                            throw new Error(`Asset exceeds size limit: ${url}`);
+                        }
+                        chunks.push(value);
+                    }
+                } finally {
+                    reader.releaseLock();
+                }
+
+                const bytes = new Uint8Array(total);
+                let offset = 0;
+                for (const chunk of chunks) {
+                    bytes.set(chunk, offset);
+                    offset += chunk.byteLength;
+                }
+                return bytes;
+            };
+
+            const copyAndLoad = async (url, maxBytes, loader) => {
+                let ptr = 0;
+                try {
+                    const data = await loadAsset(url, maxBytes);
+                    if (data.byteLength === 0) return false;
+
+                    ptr = this.malloc(data.byteLength);
+                    if (!ptr) throw new Error(`WASM allocation failed for ${url}`);
+
+                    // Use the current heap view; memory growth can replace typed-array views.
+                    if (!Module.HEAPU8 || ptr + data.byteLength > Module.HEAPU8.length) {
+                        throw new Error(`WASM heap is unavailable for ${url}`);
+                    }
+                    Module.HEAPU8.set(data, ptr);
+
+                    if (loader(ptr, data.byteLength) !== 1) {
+                        throw new Error(`Invalid binary asset: ${url}`);
+                    }
+                    return true;
+                } finally {
+                    if (ptr) this.free(ptr);
+                }
+            };
+
+            // The current opening book is ~34 MiB; leave headroom but enforce a hard ceiling.
+            try {
+                await copyAndLoad('7x6.book', 48 * 1024 * 1024,
+                    (ptr, size) => this.load_book_from_memory(ptr, size));
+            } catch (error) {
+                console.warn('Opening book unavailable; search will use the solver:', error);
             }
-            
+
+            try {
+                await copyAndLoad('opening_override.bin', 8 * 1024 * 1024,
+                    (ptr, size) => this.load_cache_from_memory(ptr, size));
+            } catch (error) {
+                console.warn('Opening cache unavailable; continuing without it:', error);
+            }
+
             this.initialized = true;
         } catch (error) {
             console.error('Failed to initialize WASM:', error);
@@ -217,7 +244,7 @@ class ConnectFourAI {
     getBestMove(game) {
         if (!this.initialized) {
             console.error('AI not initialized');
-            return 3;
+            return -1;
         }
         
         // Split 64-bit BigInt into low/high 32-bit parts
@@ -240,7 +267,7 @@ class GameController {
         this.ai = new ConnectFourAI();
         this.humanIsP1 = true;
         this.gameOver = false;
-        
+        this.aiMoveTimer = null;
         this.initUI();
         
         // Initialize WASM AI
@@ -303,7 +330,7 @@ class GameController {
         this.makeMove(col);
         
         if (!this.game.gameOver) {
-            setTimeout(() => this.aiMove(), 100);
+            this.scheduleAIMove();
         }
     }
 
@@ -329,10 +356,26 @@ class GameController {
         }
     }
 
+    scheduleAIMove() {
+        if (this.aiMoveTimer !== null) clearTimeout(this.aiMoveTimer);
+        this.aiMoveTimer = setTimeout(() => {
+            this.aiMoveTimer = null;
+            this.aiMove();
+        }, 50);
+    }
+
     aiMove() {
         if (this.game.gameOver) return;
-        
+        if (!this.ai.initialized) {
+            this.turnInfo.textContent = 'AI unavailable — reload to retry';
+            return;
+        }
+
         const col = this.ai.getBestMove(this.game);
+        if (!Number.isInteger(col) || col < 0 || col >= COLS || !this.game.canPlay(col)) {
+            this.turnInfo.textContent = 'AI could not find a valid move';
+            return;
+        }
         this.makeMove(col);
     }
 
@@ -358,12 +401,16 @@ class GameController {
     }
 
     newGame() {
+        if (this.aiMoveTimer !== null) {
+            clearTimeout(this.aiMoveTimer);
+            this.aiMoveTimer = null;
+        }
         this.game.reset();
         this.updateBoard();
         this.turnInfo.textContent = this.humanIsP1 ? 'Your turn' : 'AI thinking...';
         
         if (!this.humanIsP1) {
-            setTimeout(() => this.aiMove(), 100);
+            this.scheduleAIMove();
         }
     }
 

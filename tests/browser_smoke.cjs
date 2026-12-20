@@ -38,7 +38,8 @@ const { chromium } = require(path.join(process.env.PLAYWRIGHT_NODE_MODULES || ''
             );
         } catch (error) {
             const status = await page.locator('#turn-info').textContent();
-            throw new Error(`AI did not answer the first move (status: ${status})\\nConsole: ${browserConsole.join('\\n')}\\nPage errors: ${pageErrors.join('\\n')}\\nFailed requests: ${failedRequests.join('\\n')}\\nOriginal: ${error.message}`);
+            const playerCounts = await page.evaluate(() => ({ p1: document.querySelectorAll('.cell.player1').length, p2: document.querySelectorAll('.cell.player2').length }));
+            throw new Error(`AI did not answer the first move (status: ${status}, cells: ${JSON.stringify(playerCounts)})\\nConsole: ${browserConsole.join('\\n')}\\nPage errors: ${pageErrors.join('\\n')}\\nFailed requests: ${failedRequests.join('\\n')}\\nOriginal: ${error.message}`);
         }
 
         // Reset while keeping the worker alive.

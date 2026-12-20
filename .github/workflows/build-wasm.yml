@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: wasm-${{ github.ref }}
@@ -71,10 +71,21 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      # Keep the checked-in files served by static hosting in sync with the
-      # exact WASM build that passed the native and browser tests above.
-      - name: Publish verified WASM artifacts to main
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: connect4-wasm-build
+          path: .
+      - name: Publish verified WASM artifacts
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

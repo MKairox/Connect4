@@ -1,5 +1,5 @@
 // Dedicated Connect Four WASM worker. All CPU-heavy search stays off the UI thread.
-let Module = null;
+let wasmModule = null;
 let wasmReady = null;
 let malloc = null;
 let free = null;
@@ -57,7 +57,7 @@ async function loadAssetIntoWasm(url, limit, loader) {
     if (!ptr) throw new Error(`WASM allocation failed: ${url}`);
     try {
         // Refresh HEAPU8 after allocation because memory growth can replace the view.
-        if (ptr + bytes.length > Module.HEAPU8.length) throw new Error('WASM heap bounds check failed');
+        if (ptr + bytes.length > wasmModule.HEAPU8.length) throw new Error('WASM heap bounds check failed');
         Module.HEAPU8.set(bytes, ptr);
         if (loader(ptr, bytes.length) !== 1) throw new Error(`Invalid asset: ${url}`);
         return true;
@@ -83,7 +83,8 @@ async function initialize() {
         importScripts('wasm-config.js', 'connect4_clean.js');
         await runtimeReady;
 
-        const cwrap = Module.cwrap;
+        wasmModule = self.Module;
+        const cwrap = wasmModule.cwrap;
         malloc = cwrap('malloc', 'number', ['number']);
         free = cwrap('free', null, ['number']);
         loadBookFromMemory = cwrap('load_book_from_memory', 'number', ['number', 'number']);

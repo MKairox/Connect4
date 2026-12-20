@@ -3,6 +3,8 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <meta name="referrer" content="strict-origin-when-cross-origin">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <title>Connect Four AI</title>
@@ -38,14 +40,7 @@
         <div>Loading AI...</div>
     </div>
 
-    <script>
-        // Preload WASM binary
-        var Module = {
-            locateFile: function(file) {
-                return file;
-            }
-        };
-    </script>
+    <script src="wasm-config.js"></script>
     <script src="connect4_clean.js"></script>
     <script src="game_clean.js"></script>
 </body>

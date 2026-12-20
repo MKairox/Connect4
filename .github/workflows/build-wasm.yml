@@ -31,7 +31,7 @@ jobs:
           /tmp/connect4-security-tests
       - name: Compile WebAssembly
         run: |
-          emcc connect4_clean.cpp -O3 -flto -DNDEBUG \
+          em++ connect4_clean.cpp -O3 -flto -DNDEBUG \
             -s WASM=1 \
             -s ALLOW_MEMORY_GROWTH=1 \
             -s INITIAL_MEMORY=100663296 \

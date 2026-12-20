@@ -36,7 +36,7 @@ jobs:
             -s ALLOW_MEMORY_GROWTH=1 \
             -s INITIAL_MEMORY=100663296 \
             -s MAXIMUM_MEMORY=268435456 \
-            -s EXPORTED_FUNCTIONS='["_init_ai","_load_book","_load_book_from_memory","_load_cache","_load_cache_from_memory","_copy_to_memory","_save_cache","_reset_game","_play_move","_get_cell","_is_game_over","_get_winner","_get_best_move","_malloc","_free"]' \
+            -s EXPORTED_FUNCTIONS='["_init_ai","_load_book","_load_book_from_memory","_load_cache","_load_cache_from_memory","_copy_to_memory","_save_cache","_reset_game","_play_move","_get_cell","_is_game_over","_get_winner","_get_best_move","_get_last_search_nodes","_malloc","_free"]' \
             -s EXPORTED_RUNTIME_METHODS='["ccall","cwrap"]' \
             -s MODULARIZE=0 \
             -o connect4_clean.js
